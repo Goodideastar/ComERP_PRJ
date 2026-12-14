@@ -4,10 +4,12 @@ import { useApi } from './useApi'
 import LiquidGlass from './glass/LiquidGlass.jsx'
 import GlassButton from './glass/GlassButton.jsx'
 import TodoPanel from './components/TodoPanel.jsx'
+import ChangePassword from './components/ChangePassword.jsx'
 import Login from './pages/Login.jsx'
 import Dashboard from './pages/Dashboard.jsx'
 import Sales from './pages/Sales.jsx'
 import Production from './pages/Production.jsx'
+import Quality from './pages/Quality.jsx'
 import Purchase from './pages/Purchase.jsx'
 import Warehouse from './pages/Warehouse.jsx'
 import Rd from './pages/Rd.jsx'
@@ -21,6 +23,7 @@ const ALL_PAGES = [
   { key: 'finance', name: '财务统计', icon: '¥', group: '总览' },
   { key: 'sales', name: '销售', icon: '▤', group: '业务' },
   { key: 'production', name: '生产', icon: '⚙', group: '业务' },
+  { key: 'quality', name: '质检', icon: '◎', group: '业务' },
   { key: 'purchase', name: '采购', icon: '⇊', group: '业务' },
   { key: 'warehouse', name: '仓库', icon: '▦', group: '业务' },
   { key: 'rd', name: '研发', icon: '⚗', group: '业务' },
@@ -45,6 +48,7 @@ export default function App() {
   // 每次导航自增，用来强制页面重新挂载——页面靠 URL 上的 ?tab= 决定初始页签
   const [navSeq, setNavSeq] = useState(0)
   const [showTodo, setShowTodo] = useState(false)
+  const [showPwd, setShowPwd] = useState(false)
   const [todos, reloadTodos] = useApi(() => (me ? api.get('/todos') : null), [me?.username])
 
   // 浏览器前进 / 后退
@@ -136,6 +140,21 @@ export default function App() {
               <b>{me.name || me.username}</b>
               <span>{me.role} · 登录中</span>
             </div>
+            <GlassButton
+              className="logout-glass" title="修改密码" aria-label="修改密码"
+              onClick={() => setShowPwd(true)}
+            >
+              {/* 钥匙图标：修改密码 */}
+              <svg
+                viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+                strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"
+              >
+                <circle cx="8" cy="12" r="3.2" />
+                <path d="M11.2 12H21" />
+                <path d="M17 12v3" />
+                <path d="M20 12v2" />
+              </svg>
+            </GlassButton>
             <GlassButton className="logout-glass" title="退出登录" onClick={logout}>
               {/* 内联 SVG 电源图标：⏻ 字符在部分系统字体里缺字形，会渲染成方框 */}
               <svg
@@ -154,6 +173,7 @@ export default function App() {
         {current === 'dashboard' && <Dashboard onGoto={goto} />}
         {current === 'sales' && <Sales />}
         {current === 'production' && <Production />}
+        {current === 'quality' && <Quality />}
         {current === 'purchase' && <Purchase />}
         {current === 'warehouse' && <Warehouse />}
         {current === 'rd' && <Rd />}
@@ -171,6 +191,8 @@ export default function App() {
           }}
         />
       )}
+
+      {showPwd && <ChangePassword onClose={() => setShowPwd(false)} />}
     </div>
   )
 }

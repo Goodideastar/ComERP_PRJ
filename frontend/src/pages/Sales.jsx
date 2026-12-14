@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { api, toast, badgeClass } from '../api'
+import { useEffect, useRef, useState } from 'react'
+import { api, toast, badgeClass, isMissingEndpoint } from '../api'
 import { useApi } from '../useApi'
 import GlassButton from '../glass/GlassButton.jsx'
 import Select from '../components/Select.jsx'
@@ -286,68 +286,344 @@ function Customers() {
   )
 }
 
-/* ───────── 报价测算 ───────── */
+/* ───────── 报价测算：物料 + 人工 + 良率 + 损耗 ─────────
+   公式与 docs/api-contract-v2.md 保持一致（含中间值取 2 位小数的约定）：
+     物料成本 = Σ(BOM 用量 × 物料单价)
+     成本小计 = 物料成本 + 人工成本
+     良率折算 = round2(成本小计 ÷ 良率)
+     最终单价 = round2(良率折算 × (1 + 损耗率))
+   算例：12.50 + 3.00 = 15.50 → ÷95% = 16.32 → ×1.02 = 16.65。 */
+
+const QUOTE_DEFAULTS = { labor_cost: 3, yield_rate: 95, loss_rate: 2 }
+const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100
+
+export function calcQuote({ material_cost, labor_cost, yield_rate, loss_rate }) {
+  const material = Number(material_cost) || 0
+  const labor = Number(labor_cost) || 0
+  const yieldPct = Number(yield_rate)
+  const lossPct = Number(loss_rate)
+  const subtotal = round2(material + labor)
+  const adjusted = yieldPct > 0 && yieldPct <= 100
+    ? round2(subtotal / (yieldPct / 100))
+    : null
+  const finalPrice = adjusted == null || !Number.isFinite(lossPct)
+    ? null
+    : round2(adjusted * (1 + lossPct / 100))
+  return {
+    material_cost: material,
+    labor_cost: labor,
+    subtotal,
+    yield_rate: yieldPct,
+    loss_rate: lossPct,
+    adjusted_cost: adjusted,
+    final_price: finalPrice,
+  }
+}
+
+const quoteKey = (code) => `erp_quote_params:${code}`
+
+function loadQuoteParams(code) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(quoteKey(code)) || 'null')
+    if (!saved) return { ...QUOTE_DEFAULTS }
+    return {
+      labor_cost: Number(saved.labor_cost ?? QUOTE_DEFAULTS.labor_cost),
+      yield_rate: Number(saved.yield_rate ?? QUOTE_DEFAULTS.yield_rate),
+      loss_rate: Number(saved.loss_rate ?? QUOTE_DEFAULTS.loss_rate),
+    }
+  } catch {
+    return { ...QUOTE_DEFAULTS }
+  }
+}
+
 function Quotes() {
   const [prods] = useApi(() => api.get('/products'))
   const [code, setCode] = useState('')
-  const [quote, setQuote] = useState(null)
+  const [params, setParams] = useState(QUOTE_DEFAULTS)
+  const [product, setProduct] = useState(null)
+  const [bomRows, setBomRows] = useState([])
+  const [materialCost, setMaterialCost] = useState(null)
+  const [reloadSeq, setReloadSeq] = useState(0)
+  const [loading, setLoading] = useState(false)
+  const [loadErr, setLoadErr] = useState('')
+  const [backend, setBackend] = useState('unknown') // unknown | ok | missing | error
+  const [backendQuote, setBackendQuote] = useState(null)
+  const backendDown = useRef(false)
 
-  async function calc() {
-    if (!code) return toast('请先选择产品', 'error')
-    try {
-      const p = await api.get('/products/' + code)
-      const mats = await api.get('/inventory')
-      let cost = 0
-      for (const b of p.bom) {
-        const m = mats.find((x) => x.sku === b.sku)
-        cost += b.quantity * (m?.unit_price || 0)
+  // 选中产品后加载 BOM 与最新物料单价，并按产品恢复上次报价参数
+  useEffect(() => {
+    if (!code) {
+      setProduct(null)
+      setBomRows([])
+      setMaterialCost(null)
+      setLoadErr('')
+      setBackend('unknown')
+      setBackendQuote(null)
+      backendDown.current = false
+      return
+    }
+    setParams(loadQuoteParams(code))
+    setProduct(null)
+    setMaterialCost(null)
+    setBomRows([])
+    setBackend('unknown')
+    setBackendQuote(null)
+    backendDown.current = false
+    let alive = true
+    ;(async () => {
+      setLoading(true)
+      setLoadErr('')
+      try {
+        const [p, mats] = await Promise.all([api.get('/products/' + code), api.get('/inventory')])
+        const priceOf = Object.fromEntries((mats || []).map((m) => [m.sku, m.unit_price || 0]))
+        let cost = 0
+        const rows = (p.bom || []).map((b) => {
+          const unit = priceOf[b.sku] || 0
+          const line = round2((b.quantity || 0) * unit)
+          cost += line
+          return { sku: b.sku, name: b.name, quantity: b.quantity, unit_price: unit, line_total: line }
+        })
+        if (!alive) return
+        setProduct(p)
+        setBomRows(rows)
+        setMaterialCost(round2(cost))
+      } catch (e) {
+        if (alive) setLoadErr(e.message || '加载产品 BOM 失败')
+      } finally {
+        if (alive) setLoading(false)
       }
-      setQuote({ product: `${p.code} · ${p.name}`, material_cost: cost, margin: 1.3 })
-    } catch (e) { toast(e.message, 'error') }
+    })()
+    return () => { alive = false }
+  }, [code, reloadSeq])
+
+  // 后端 /quotes/preview 存在则以后端结果为准；404/网络错误只静默降级一次，不 toast
+  useEffect(() => {
+    if (!code || materialCost == null || backendDown.current) return
+    const local = calcQuote({ material_cost: materialCost, ...params })
+    if (local.final_price == null) return
+    let alive = true
+    const timer = setTimeout(async () => {
+      try {
+        const r = await api.post('/quotes/preview', {
+          product_code: code,
+          material_cost: local.material_cost,
+          labor_cost: local.labor_cost,
+          yield_rate: local.yield_rate,
+          loss_rate: local.loss_rate,
+        })
+        if (!alive) return
+        setBackend('ok')
+        setBackendQuote(r && typeof r === 'object' ? r : null)
+      } catch (e) {
+        if (!alive || e.status === 401) return
+        // 失败后不再重试，保持本地计算；区分「未实现」与其他错误用于文案
+        backendDown.current = true
+        setBackend(isMissingEndpoint(e) ? 'missing' : 'error')
+        setBackendQuote(null)
+      }
+    }, 400)
+    return () => { alive = false; clearTimeout(timer) }
+  }, [code, materialCost, params])
+
+  const local = materialCost == null ? null : calcQuote({ material_cost: materialCost, ...params })
+  const shown = local && backend === 'ok' && backendQuote?.final_price != null
+    ? { ...local, final_price: Number(backendQuote.final_price) }
+    : local
+  const example = calcQuote({ material_cost: 12.5, ...QUOTE_DEFAULTS })
+
+  function setParam(k, v) {
+    const next = { ...params, [k]: v === '' ? '' : Number(v) }
+    setParams(next)
+    if (code) {
+      try { localStorage.setItem(quoteKey(code), JSON.stringify(next)) } catch { /* 隐私模式忽略 */ }
+    }
+  }
+
+  async function refresh() {
+    if (!code) return
+    setReloadSeq((n) => n + 1)
   }
 
   return (
     <>
       <div className="card" style={{ marginBottom: 14 }}>
         <div className="row" style={{ flexWrap: 'wrap' }}>
-          <Select  style={{ maxWidth: 320 }} value={code} onChange={(e) => setCode(e.target.value)}>
+          <Select style={{ maxWidth: 320 }} value={code} onChange={(e) => setCode(e.target.value)}>
             <option value="">请选择产品</option>
             {(prods || []).map((p) => <option key={p.code} value={p.code}>{p.code} · {p.name}</option>)}
           </Select>
-          <GlassButton variant="primary" onClick={calc}>计算报价</GlassButton>
+          <GlassButton onClick={refresh} disabled={!code}>刷新 BOM 与单价</GlassButton>
+          <span style={{ fontSize: 12, color: 'var(--text-faint)' }}>
+            人工 / 良率 / 损耗按产品记忆在本机浏览器
+          </span>
         </div>
       </div>
 
-      {quote ? (
-        <div className="card">
-          <div className="form-grid">
-            <div className="field"><label>产品</label><input className="input" value={quote.product} disabled /></div>
-            <div className="field">
-              <label>物料成本 (估)</label>
-              <input className="input" value={'¥' + quote.material_cost.toFixed(4)} disabled />
+      {loading && <div className="notice" style={{ marginBottom: 14 }}>正在加载 BOM 与物料单价…</div>}
+
+      {loadErr && (
+        <div className="notice is-warn" style={{ marginBottom: 14 }}>
+          加载失败：{loadErr}
+        </div>
+      )}
+
+      {!code && (
+        <div className="empty">
+          <b>选择产品后自动计算报价</b>
+          物料成本按 BOM 用量 × 物料单价汇总，再叠加人工、良率与损耗
+        </div>
+      )}
+
+      {code && product && shown && (
+        <>
+          <div className="card" style={{ marginBottom: 14 }}>
+            <div className="row-between" style={{ flexWrap: 'wrap', marginBottom: 12 }}>
+              <div>
+                <strong>{product.code} · {product.name}</strong>
+                <span style={{ color: 'var(--text-faint)', fontSize: 12, marginLeft: 8 }}>
+                  BOM {product.bom_version || '—'} · {bomRows.length} 行
+                </span>
+              </div>
+              <span className={`badge ${backend === 'ok' ? 'b-green' : 'b-blue'}`}>
+                <span className="dot" />
+                {backend === 'ok' ? '后端预览' : '本地计算'}
+              </span>
             </div>
-            <div className="field">
-              <label>加价系数</label>
-              <input
-                className="input" type="number" step="0.1" value={quote.margin}
-                onChange={(e) => setQuote((q) => ({ ...q, margin: Number(e.target.value) }))}
-              />
+
+            <div className="form-grid" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}>
+              <div className="field">
+                <label>人工成本 (¥)</label>
+                <input
+                  className="input" type="number" min="0" step="0.01" value={params.labor_cost}
+                  onChange={(e) => setParam('labor_cost', e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label>良率 (%)</label>
+                <input
+                  className="input" type="number" min="1" max="100" step="0.1" value={params.yield_rate}
+                  onChange={(e) => setParam('yield_rate', e.target.value)}
+                />
+                {!(Number(params.yield_rate) > 0 && Number(params.yield_rate) <= 100) && (
+                  <span style={{ fontSize: 11.5, color: 'var(--bad)', fontWeight: 600 }}>良率需在 0–100% 之间</span>
+                )}
+              </div>
+              <div className="field">
+                <label>损耗率 (%)</label>
+                <input
+                  className="input" type="number" min="0" step="0.1" value={params.loss_rate}
+                  onChange={(e) => setParam('loss_rate', e.target.value)}
+                />
+              </div>
             </div>
-            <div className="field">
-              <label>建议单价</label>
-              <input
-                className="input" disabled style={{ color: 'var(--good)', fontWeight: 700 }}
-                value={'¥' + (quote.material_cost * quote.margin).toFixed(4)}
-              />
+
+            <div className="section-title">成本明细</div>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>项目</th><th className="num">金额 (¥)</th><th>说明</th></tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>物料成本</td>
+                    <td className="num">{shown.material_cost.toFixed(2)}</td>
+                    <td style={{ color: 'var(--text-faint)', fontSize: 12 }}>Σ(BOM 用量 × 物料单价)</td>
+                  </tr>
+                  <tr>
+                    <td>人工成本</td>
+                    <td className="num">{shown.labor_cost.toFixed(2)}</td>
+                    <td style={{ color: 'var(--text-faint)', fontSize: 12 }}>按产品记忆的本机参数</td>
+                  </tr>
+                  <tr>
+                    <td><b>成本小计</b></td>
+                    <td className="num"><b>{shown.subtotal.toFixed(2)}</b></td>
+                    <td style={{ color: 'var(--text-faint)', fontSize: 12 }}>物料 + 人工</td>
+                  </tr>
+                  <tr>
+                    <td>良率折算</td>
+                    <td className="num">{shown.adjusted_cost == null ? '—' : shown.adjusted_cost.toFixed(2)}</td>
+                    <td style={{ color: 'var(--text-faint)', fontSize: 12 }}>
+                      成本小计 ÷ {Number(shown.yield_rate) || 0}%（中间值取 2 位小数）
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>损耗率</td>
+                    <td className="num">{Number(shown.loss_rate) || 0}%</td>
+                    <td style={{ color: 'var(--text-faint)', fontSize: 12 }}>良率折算 × (1 + 损耗率)</td>
+                  </tr>
+                  <tr>
+                    <td><b>最终单价</b></td>
+                    <td className="num" style={{ color: 'var(--good)', fontWeight: 800 }}>
+                      {shown.final_price == null ? '—' : '¥' + shown.final_price.toFixed(2)}
+                    </td>
+                    <td style={{ color: 'var(--text-faint)', fontSize: 12 }}>
+                      {backend === 'ok' ? '以后端 /quotes/preview 为准' : '本地公式计算，可直接复核'}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
             </div>
+
+            {backend === 'missing' && (
+              <div className="notice" style={{ marginTop: 12 }}>
+                后端 <span className="mono">POST /api/v1/quotes/preview</span> 暂未提供，
+                当前使用本地公式计算；接口上线后会自动切换为后端预览。
+              </div>
+            )}
+            {backend === 'error' && (
+              <div className="notice is-warn" style={{ marginTop: 12 }}>
+                后端报价预览调用失败，已回退本地公式计算；可点击「刷新 BOM 与单价」重试。
+              </div>
+            )}
+
+            <details style={{ marginTop: 14 }}>
+              <summary style={{ cursor: 'pointer', fontSize: 12.5, color: 'var(--text-dim)', fontWeight: 700 }}>
+                物料成本明细（BOM × 单价）
+              </summary>
+              <div className="table-wrap" style={{ marginTop: 10 }}>
+                <table>
+                  <thead>
+                    <tr><th>物料</th><th>名称</th><th className="num">用量</th><th className="num">单价</th><th className="num">小计</th></tr>
+                  </thead>
+                  <tbody>
+                    {bomRows.map((r) => (
+                      <tr key={r.sku}>
+                        <td><strong className="mono">{r.sku}</strong></td>
+                        <td>{r.name}</td>
+                        <td className="num">{Number(r.quantity).toLocaleString()}</td>
+                        <td className="num">¥{r.unit_price.toFixed(2)}</td>
+                        <td className="num">¥{r.line_total.toFixed(2)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {bomRows.length === 0 && <div className="empty">该产品没有 BOM 行</div>}
+              </div>
+            </details>
           </div>
-          <div style={{ marginTop: 14, fontSize: 12, color: 'var(--text-dim)' }}>
-            估算方式：Σ(BOM 用量 × 最新采购价) × 加价系数。人工、良率、损耗未计入，正式报价请结合经验系数。
+        </>
+      )}
+
+      <details className="card" open={!code}>
+        <summary style={{ cursor: 'pointer', fontSize: 13, fontWeight: 800 }}>
+          报价公式与可复核算例
+        </summary>
+        <div style={{ fontSize: 12.5, color: 'var(--text-dim)', lineHeight: 2, marginTop: 10 }}>
+          <div className="mono">物料成本 = Σ(BOM 用量 × 物料单价)</div>
+          <div className="mono">成本小计 = 物料成本 + 人工成本</div>
+          <div className="mono">良率折算 = round2(成本小计 ÷ 良率)</div>
+          <div className="mono">最终单价 = round2(良率折算 × (1 + 损耗率))</div>
+          <div style={{ marginTop: 8 }}>
+            算例：物料 {example.material_cost.toFixed(2)} + 人工 {example.labor_cost.toFixed(2)} ={' '}
+            <b>{example.subtotal.toFixed(2)}</b>；良率 {example.yield_rate}% →{' '}
+            <b>{example.adjusted_cost.toFixed(2)}</b>；损耗 {example.loss_rate}% →{' '}
+            <b style={{ color: 'var(--good)' }}>{example.final_price.toFixed(2)}</b>。
+          </div>
+          <div style={{ color: 'var(--text-faint)', marginTop: 4 }}>
+            注意：良率折算先取 2 位小数再计损耗，才能与算例 16.65 完全一致。
           </div>
         </div>
-      ) : (
-        <div className="empty">选择产品后点击「计算报价」</div>
-      )}
+      </details>
     </>
   )
 }
