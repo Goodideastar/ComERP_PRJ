@@ -1,0 +1,236 @@
+/* ============================================================
+   液态玻璃（自研实现，不依赖第三方库）
+
+   结构（见 glass/LiquidGlass.jsx）：
+     .lg            容器，负责圆角 / 阴影 / 表面着色
+     .lg__warp      背景模糊 + 饱和 +（可选）SVG 位移折射
+     .lg__sheen     顶部光泽
+     .lg__rim       1.4px 边缘镜面高光环
+     .lg__content   内容层
+
+   只用在导航栏、页签、按钮这些「控件」上；内容区（卡片/表格/表单）
+   走普通表面，避免大面积滤镜拖慢合成。
+   ============================================================ */
+
+.lg {
+  --lg-radius: 22px;
+  position: relative;
+  border-radius: var(--lg-radius);
+  isolation: isolate;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.34);
+}
+.lg__filter { position: absolute; width: 0; height: 0; pointer-events: none; }
+
+/* 背景层：backdrop-filter 由组件内联设置（模糊半径 / 饱和度 / 折射滤镜） */
+.lg__warp {
+  position: absolute; inset: 0; z-index: 0;
+  border-radius: inherit;
+  overflow: hidden;
+}
+
+/* 顶部光泽：让表面读起来是「一块玻璃」而不是一块深色板 */
+.lg__sheen {
+  position: absolute; inset: 0; z-index: 1;
+  border-radius: inherit; pointer-events: none;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.10) 0%,
+    rgba(255, 255, 255, 0.03) 20%,
+    rgba(255, 255, 255, 0) 42%
+  );
+}
+
+/* 边缘镜面高光环：两层遮罩异或得到 1.4px 的环，左上最亮 */
+.lg__rim {
+  position: absolute; inset: 0; z-index: 2;
+  border-radius: inherit; pointer-events: none;
+  padding: 1.4px;
+  mix-blend-mode: screen;
+  opacity: 0.72;
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  box-shadow:
+    0 0 0 0.5px rgba(255, 255, 255, 0.55) inset,
+    0 1px 3px rgba(255, 255, 255, 0.30) inset,
+    0 1px 5px rgba(0, 0, 0, 0.35);
+  background: linear-gradient(
+    140deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0.30) 32%,
+    rgba(255, 255, 255, 0.90) 62%,
+    rgba(255, 255, 255, 0) 100%
+  );
+}
+
+.lg__content { position: relative; z-index: 3; }
+
+/* ---------- 侧边栏玻璃面板 ---------- */
+.sidebar-glass { padding: 20px 16px 16px; }
+
+/* ---------- 导航胶囊 ---------- */
+.nav-item::after {
+  content: "";
+  position: absolute; inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  pointer-events: none;
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.4) inset;
+  background: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.75) 0%,
+    rgba(255, 255, 255, 0.25) 28%,
+    rgba(255, 255, 255, 0.06) 60%,
+    rgba(255, 255, 255, 0.25) 100%
+  );
+  opacity: 0;
+  transition: opacity 0.16s ease;
+}
+.nav-item { background: linear-gradient(180deg, rgba(255, 255, 255, 0.10) 0%, rgba(255, 255, 255, 0.04) 55%, rgba(255, 255, 255, 0.02) 100%); }
+.nav-item::after { opacity: 0.5; }
+.nav-item:hover::after { opacity: 0.85; }
+.nav-item.active {
+  color: #fff;
+  background: linear-gradient(180deg, rgba(132, 180, 255, 0.48) 0%, rgba(77, 141, 255, 0.26) 55%, rgba(77, 141, 255, 0.14) 100%);
+}
+.nav-item.active::after { opacity: 0.95; }
+
+/* ---------- 页签胶囊 ---------- */
+.tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 18px; }
+.tab {
+  position: relative;
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 8px 16px; border-radius: var(--r-pill);
+  font-size: 13px; font-weight: 600; color: var(--text-dim);
+  cursor: pointer; user-select: none; border: 0;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.13) 0%, rgba(255, 255, 255, 0.05) 55%, rgba(255, 255, 255, 0.02) 100%);
+  transition: color 0.16s ease, transform 0.16s ease;
+}
+.tab::after {
+  content: "";
+  position: absolute; inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  pointer-events: none;
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.4) inset;
+  background: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.75) 0%,
+    rgba(255, 255, 255, 0.25) 28%,
+    rgba(255, 255, 255, 0.06) 60%,
+    rgba(255, 255, 255, 0.25) 100%
+  );
+  opacity: 0.5;
+  transition: opacity 0.16s ease;
+}
+.tab:hover { color: var(--text); transform: translateY(-1px); }
+.tab:hover::after { opacity: 0.85; }
+.tab:active { transform: scale(0.97); }
+.tab.active {
+  color: #fff;
+  background: linear-gradient(180deg, rgba(132, 180, 255, 0.48) 0%, rgba(77, 141, 255, 0.26) 55%, rgba(77, 141, 255, 0.14) 100%);
+}
+.tab.active::after { opacity: 0.95; }
+.tab-count {
+  min-width: 18px; height: 18px; padding: 0 5px; border-radius: var(--r-pill);
+  display: inline-grid; place-items: center;
+  font-size: 11px; font-weight: 800;
+  background: var(--warn); color: #1a1204;
+}
+
+/* ============================================================
+   玻璃按钮
+   尺寸令牌由占位层（.gb-sizer）与玻璃层共用，保证两者盒模型一致；
+   玻璃层绝对定位居中，弹性位移 / 拉伸由组件内联 transform 驱动。
+   ============================================================ */
+.gb {
+  --gb-pad: 10px 20px;
+  --gb-fs: 13px;
+  --gb-fw: 600;
+  position: relative; display: inline-flex; align-items: center; vertical-align: middle;
+}
+.gb.sm { --gb-pad: 6px 14px; --gb-fs: 12px; }
+
+.gb-sizer {
+  visibility: hidden; white-space: nowrap; pointer-events: none;
+  padding: var(--gb-pad);
+  /* 与玻璃内容层用同一种布局（flex），两者盒模型才会完全一致 */
+  display: flex; align-items: center;
+}
+.gb-label {
+  display: inline-block;
+  font-size: var(--gb-fs); font-weight: var(--gb-fw); line-height: 1;
+  color: #fff; white-space: nowrap; user-select: none;
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.22);
+}
+.gb .lg { padding: var(--gb-pad); cursor: pointer; display: flex; }
+/* 内容层撑满玻璃的内容盒并居中：否则内容层只有自身高度、贴在顶部，
+   固定尺寸的按钮（登出）图标就会偏上，整宽按钮的文字会靠左 */
+.gb .lg__content { flex: 1; display: flex; align-items: center; justify-content: center; }
+.gb-glass {
+  position: absolute; top: 50%; left: 50%;
+  transform: translate(-50%, -50%);
+  transition: transform 0.2s ease-out;
+}
+.gb .lg {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.24) 0%,
+    rgba(255, 255, 255, 0.10) 52%,
+    rgba(255, 255, 255, 0.05) 100%
+  );
+}
+.gb.primary .lg {
+  background: linear-gradient(
+    180deg,
+    rgba(132, 180, 255, 0.52) 0%,
+    rgba(77, 141, 255, 0.26) 52%,
+    rgba(77, 141, 255, 0.14) 100%
+  );
+}
+.gb.danger .lg {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 128, 128, 0.44) 0%,
+    rgba(255, 107, 107, 0.20) 52%,
+    rgba(255, 107, 107, 0.10) 100%
+  );
+}
+.gb.danger .gb-label { color: #ffd6d6; }
+.gb.is-disabled { pointer-events: none; opacity: 0.4; }
+
+.gb.block { display: flex; width: 100%; }
+.gb.block .gb-sizer { flex: 1; justify-content: center; }
+.gb.block .gb-glass { width: 100%; }
+.gb.block .lg { width: 100%; }
+
+/* 退出登录：32×32 正圆。小面积上高光环要更细，否则整圈发白显得很重 */
+.gb.logout-glass { --gb-pad: 0; width: 32px; height: 32px; flex: none; }
+.gb.logout-glass .gb-sizer {
+  width: 32px; height: 32px; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+}
+.gb.logout-glass .gb-glass,
+.gb.logout-glass .lg { width: 32px; height: 32px; }
+.gb.logout-glass .lg__rim { padding: 1px; opacity: 0.5; }
+.gb.logout-glass .lg__sheen { display: none; }
+.gb.logout-glass .gb-label { font-size: 14px; }
+.gb.logout-glass svg { display: block; }
+.gb.logout-glass:hover .lg {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 128, 128, 0.44) 0%,
+    rgba(255, 107, 107, 0.20) 52%,
+    rgba(255, 107, 107, 0.10) 100%
+  );
+}
+.gb.logout-glass:hover .gb-label { color: #ffd6d6; }
+
+/* 登录页整宽主按钮 */
+.gb.login-btn { margin-top: 20px; --gb-pad: 12px 18px; }

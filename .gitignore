@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# 数据库（本地演示数据，不入库；启动时自动建表）
+*.db
+
+# Node
+node_modules/
+
+# 前端旧版备份（已整体重写为 React，勿参考）
+frontend/_vue_backup/
+
+# 编辑器/本地设置
+.vscode/
+.claude/
+.workbuddy/
+*.local
+/dist/
